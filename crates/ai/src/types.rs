@@ -565,11 +565,34 @@ pub enum EmbeddingMediaFormat {
     ChatMessages,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum EmbeddingVector {
     Float(Vec<f32>),
     Base64(String),
+}
+
+// Read through `Value` rather than `#[serde(untagged)]`: an untagged enum buffers numbers as
+// maps when serde_json's `arbitrary_precision` feature is on (Cargo turns it on for every crate
+// when any crate in the build asks for it), and then no variant matches.
+impl<'de> Deserialize<'de> for EmbeddingVector {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::String(encoded) => Ok(Self::Base64(encoded)),
+            Value::Array(values) => values
+                .iter()
+                .map(|value| {
+                    value.as_f64().map(|number| number as f32).ok_or_else(|| {
+                        de::Error::custom("an embedding holds a value that is not a number")
+                    })
+                })
+                .collect::<std::result::Result<_, _>>()
+                .map(Self::Float),
+            _ => Err(de::Error::custom(
+                "an embedding is neither numbers nor a base64 string",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2498,5 +2521,38 @@ mod tests {
     fn chat_template_float_values_reject_non_finite_numbers() {
         assert!(ChatTemplateKwargValue::from_f64(f64::NAN).is_none());
         assert!(ChatTemplateKwargValue::from_f64(f64::INFINITY).is_none());
+    }
+
+    // CI also runs these with serde_json's `arbitrary_precision` feature on.
+    #[test]
+    fn embedding_vector_decodes_floats() {
+        let vector: EmbeddingVector = serde_json::from_str("[0.5, -1.25, 2]").unwrap();
+        assert_eq!(vector, EmbeddingVector::Float(vec![0.5, -1.25, 2.0]));
+    }
+
+    #[test]
+    fn embedding_vector_decodes_base64() {
+        let vector: EmbeddingVector = serde_json::from_str("\"AAAAPw==\"").unwrap();
+        assert_eq!(vector, EmbeddingVector::Base64("AAAAPw==".to_string()));
+    }
+
+    #[test]
+    fn embedding_vector_rejects_other_values() {
+        assert!(serde_json::from_str::<EmbeddingVector>("[0.5, \"x\"]").is_err());
+        assert!(serde_json::from_str::<EmbeddingVector>("{}").is_err());
+    }
+
+    #[test]
+    fn embedding_vector_round_trips() {
+        for vector in [
+            EmbeddingVector::Float(vec![0.5, -1.25]),
+            EmbeddingVector::Base64("AAAAPw==".to_string()),
+        ] {
+            let json = serde_json::to_string(&vector).unwrap();
+            assert_eq!(
+                serde_json::from_str::<EmbeddingVector>(&json).unwrap(),
+                vector
+            );
+        }
     }
 }

@@ -47,6 +47,11 @@ jobs:
       - name: Run tests
         run: cargo test --all --verbose
 
+      # Cargo turns a feature on for every crate when any crate in the build asks for it, so
+      # decoding must also work in apps that turn on serde_json's `arbitrary_precision`.
+      - name: Run embedding tests with serde_json arbitrary_precision
+        run: cargo test -p ai --features serde_json/arbitrary_precision embedding_vector
+
       - name: Login to crates.io
         uses: actions-rs/cargo@v1
         if: startsWith(github.ref, 'refs/tags/')
