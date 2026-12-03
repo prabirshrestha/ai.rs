@@ -602,26 +602,44 @@ impl EmbeddingVector {
     }
 }
 
-// Read through `Value` rather than derive `#[serde(untagged)]`: an untagged enum buffers numbers
-// as maps when serde_json's `arbitrary_precision` feature is on, as some applications turn it on,
+// Hand-written rather than derived `#[serde(untagged)]`: an untagged enum buffers numbers as
+// maps when serde_json's `arbitrary_precision` feature is on, as some applications turn it on,
 // and then no variant matches.
 impl<'de> Deserialize<'de> for EmbeddingVector {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        match Value::deserialize(deserializer)? {
-            Value::String(encoded) => Ok(Self::Base64(encoded)),
-            Value::Array(values) => values
-                .iter()
-                .map(|value| {
-                    value.as_f64().map(|number| number as f32).ok_or_else(|| {
-                        de::Error::custom("an embedding holds a value that is not a number")
-                    })
-                })
-                .collect::<std::result::Result<_, _>>()
-                .map(Self::Float),
-            _ => Err(de::Error::custom(
-                "an embedding is neither numbers nor a base64 string",
-            )),
+        struct VectorVisitor;
+
+        impl<'de> de::Visitor<'de> for VectorVisitor {
+            type Value = EmbeddingVector;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a list of numbers or a base64 string")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(value) = seq.next_element::<f32>()? {
+                    values.push(value);
+                }
+                Ok(EmbeddingVector::Float(values))
+            }
+
+            fn visit_str<E: de::Error>(self, encoded: &str) -> std::result::Result<Self::Value, E> {
+                Ok(EmbeddingVector::Base64(encoded.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(
+                self,
+                encoded: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(EmbeddingVector::Base64(encoded))
+            }
         }
+
+        deserializer.deserialize_any(VectorVisitor)
     }
 }
 
@@ -2017,6 +2035,10 @@ mod tests {
         assert_eq!(encoded, EmbeddingVector::Base64("AACAPgAAgL8=".to_string()));
         assert!(serde_json::from_str::<EmbeddingVector>(r#"["x"]"#).is_err());
         assert!(serde_json::from_str::<EmbeddingVector>("{}").is_err());
+        // Inside a larger response, as a provider's `data[].embedding`.
+        let nested: Vec<EmbeddingVector> =
+            serde_json::from_value(json!([[0.5, 1], "AACAPgAAgL8="])).unwrap();
+        assert_eq!(nested[0], EmbeddingVector::Float(vec![0.5, 1.0]));
 
         let batch = EmbeddingBatch {
             embeddings: vec![floats, encoded],
