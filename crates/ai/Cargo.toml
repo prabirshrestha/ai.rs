@@ -29,4 +29,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+# Some applications turn this on, Laravel for Rust ones among them; the tests decode with it.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { workspace = true, features = ["test-util"] }
