@@ -565,11 +565,64 @@ pub enum EmbeddingMediaFormat {
     ChatMessages,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum EmbeddingVector {
     Float(Vec<f32>),
+    /// Little-endian `f32`s, base64-encoded, as `encoding_format: "base64"` returns them.
     Base64(String),
+}
+
+impl EmbeddingVector {
+    /// The vector's numbers, decoding a base64 vector.
+    pub fn to_f32(&self) -> Result<Vec<f32>> {
+        match self {
+            Self::Float(values) => Ok(values.clone()),
+            Self::Base64(encoded) => {
+                use base64::Engine as _;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|e| {
+                        crate::Error::InvalidProviderResponse(format!("base64 embedding: {e}"))
+                    })?;
+                if bytes.len() % 4 != 0 {
+                    return Err(crate::Error::InvalidProviderResponse(format!(
+                        "base64 embedding of {} bytes is not whole f32s",
+                        bytes.len()
+                    )));
+                }
+                Ok(bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect())
+            }
+        }
+    }
+}
+
+// Read through `Value` rather than derive `#[serde(untagged)]`: an untagged enum buffers numbers
+// as maps when serde_json's `arbitrary_precision` feature is on, as some applications turn it on,
+// and then no variant matches.
+impl<'de> Deserialize<'de> for EmbeddingVector {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::String(encoded) => Ok(Self::Base64(encoded)),
+            Value::Array(values) => values
+                .iter()
+                .map(|value| {
+                    value.as_f64().map(|number| number as f32).ok_or_else(|| {
+                        de::Error::custom("an embedding holds a value that is not a number")
+                    })
+                })
+                .collect::<std::result::Result<_, _>>()
+                .map(Self::Float),
+            _ => Err(de::Error::custom(
+                "an embedding is neither numbers nor a base64 string",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,6 +650,16 @@ pub struct EmbeddingBatch {
     pub model: String,
     /// `None` when the server sent no `usage`.
     pub usage: Option<EmbeddingUsage>,
+}
+
+impl EmbeddingBatch {
+    /// Every vector's numbers, whichever encoding the server sent.
+    pub fn vectors(&self) -> Result<Vec<Vec<f32>>> {
+        self.embeddings
+            .iter()
+            .map(EmbeddingVector::to_f32)
+            .collect()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1945,6 +2008,36 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn embedding_vectors_decode_numbers_and_base64() {
+        let floats: EmbeddingVector = serde_json::from_str("[0.25, -1, 3e-2]").unwrap();
+        assert_eq!(floats, EmbeddingVector::Float(vec![0.25, -1.0, 0.03]));
+        let encoded: EmbeddingVector = serde_json::from_str(r#""AACAPgAAgL8=""#).unwrap();
+        assert_eq!(encoded, EmbeddingVector::Base64("AACAPgAAgL8=".to_string()));
+        assert!(serde_json::from_str::<EmbeddingVector>(r#"["x"]"#).is_err());
+        assert!(serde_json::from_str::<EmbeddingVector>("{}").is_err());
+
+        let batch = EmbeddingBatch {
+            embeddings: vec![floats, encoded],
+            model: "m".to_string(),
+            usage: None,
+        };
+        assert_eq!(
+            batch.vectors().unwrap(),
+            vec![vec![0.25, -1.0, 0.03], vec![0.25, -1.0]]
+        );
+        assert!(
+            EmbeddingVector::Base64("AAA=".to_string())
+                .to_f32()
+                .is_err()
+        );
+        assert!(
+            EmbeddingVector::Base64("not base64!".to_string())
+                .to_f32()
+                .is_err()
+        );
+    }
 
     fn assistant_message() -> AssistantMessage {
         AssistantMessage {
